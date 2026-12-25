@@ -513,3 +513,19 @@ def test_settings_does_not_auto_generate_in_production() -> None:
     s = Settings(environment="production", secret_key="", oauth_state_secret="")
     assert s.secret_key == ""
     assert s.oauth_state_secret == ""
+
+
+def test_startup_migrations_keep_application_logging(tmp_path: Path, monkeypatch) -> None:
+    """Migrating at startup must not silence the server or the app afterwards."""
+    import logging
+
+    import app.db as db_module
+
+    _patch_lifespan_for_tmp_db(tmp_path, monkeypatch)
+    names = ("uvicorn.error", "uvicorn.access", "app.api.endpoints.auth")
+    for name in names:
+        monkeypatch.setattr(logging.getLogger(name), "disabled", False)
+
+    db_module.run_alembic_upgrade()
+
+    assert [name for name in names if logging.getLogger(name).disabled] == []
