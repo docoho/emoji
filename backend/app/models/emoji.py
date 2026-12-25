@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import Index
+from sqlalchemy import Index, UniqueConstraint
 from sqlmodel import Field, SQLModel
 
 
@@ -29,6 +29,9 @@ class EmojiSubmission(SQLModel, table=True):
         self.keywords = ",".join(sorted({tag.strip() for tag in value if tag.strip()}))
 
     __table_args__ = (
+        UniqueConstraint(
+            "symbol", "title", name="uq_emojisubmission_symbol_title"
+        ),
         Index("idx_emojisubmission_status_created", "moderation_status", "created_at"),
         Index("idx_emojisubmission_submitter_created", "submitter_id", "created_at"),
         Index("idx_emojisubmission_category", "category"),

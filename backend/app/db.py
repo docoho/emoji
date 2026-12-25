@@ -44,12 +44,46 @@ def _stamp_legacy_if_needed(cfg: Any) -> None:
     from alembic import command
     from sqlalchemy import inspect
 
+    import app.models  # noqa: F401 - register the expected model tables
+
     inspector = inspect(engine)
     table_names = set(inspector.get_table_names())
     if "alembic_version" in table_names:
         return
     if "user" not in table_names or "emojisubmission" not in table_names:
         return
+
+    expected_tables = {
+        name: {column.name for column in table.columns}
+        for name, table in SQLModel.metadata.tables.items()
+    }
+    missing_tables = sorted(set(expected_tables) - table_names)
+    missing_columns: dict[str, list[str]] = {}
+    for table_name, expected_columns in expected_tables.items():
+        if table_name not in table_names:
+            continue
+        actual_columns = {
+            column["name"] for column in inspector.get_columns(table_name)
+        }
+        missing = sorted(expected_columns - actual_columns)
+        if missing:
+            missing_columns[table_name] = missing
+
+    if missing_tables or missing_columns:
+        details: list[str] = []
+        if missing_tables:
+            details.append(f"missing tables: {', '.join(missing_tables)}")
+        if missing_columns:
+            column_details = ", ".join(
+                f"{table}({', '.join(columns)})"
+                for table, columns in sorted(missing_columns.items())
+            )
+            details.append(f"missing columns: {column_details}")
+        raise RuntimeError(
+            "Legacy database schema is incomplete; refusing to stamp the Alembic "
+            f"baseline ({'; '.join(details)}). Back up the database and reconcile "
+            "its schema before restarting."
+        )
     command.stamp(cfg, ALEMBIC_BASELINE_REVISION)
 
 

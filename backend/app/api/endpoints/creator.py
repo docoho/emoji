@@ -7,7 +7,7 @@ from sqlalchemy import and_, func, or_
 from sqlmodel import Session, select
 
 from app.api.deps import get_current_user
-from app.api.helpers import load_comment_counts, load_like_counts, normalize_keywords
+from app.api.helpers import commit_emoji_change, load_comment_counts, load_like_counts, normalize_keywords
 from app.core.emoji_moderation import (
     EMOJI_MODERATION_STATUSES,
     EMOJI_STATUS_APPROVED,
@@ -177,7 +177,7 @@ def create_creator_emoji(
     )
     submission.keyword_list = normalize_keywords(payload.keywords)
     session.add(submission)
-    session.commit()
+    commit_emoji_change(session)
     session.refresh(submission)
     return _build_emoji(submission, current_user=current_user)
 
@@ -209,7 +209,7 @@ def update_creator_emoji(
         submission.keyword_list = normalize_keywords(payload.keywords)
 
     session.add(submission)
-    session.commit()
+    commit_emoji_change(session)
     session.refresh(submission)
     like_counts = load_like_counts(session, [emoji_id])
     comment_counts = load_comment_counts(session, [emoji_id])
@@ -265,7 +265,7 @@ def duplicate_creator_emoji(
     )
     duplicate.keyword_list = list(source.keyword_list)
     session.add(duplicate)
-    session.commit()
+    commit_emoji_change(session)
     session.refresh(duplicate)
     return _build_emoji(duplicate, current_user=current_user)
 

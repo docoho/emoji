@@ -1,5 +1,9 @@
+import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from sqlalchemy.exc import IntegrityError
 
+from app.api.helpers import commit_emoji_change
 from tests.helpers import approve_emoji
 
 
@@ -71,6 +75,25 @@ def test_duplicate_submission_rejected(client: TestClient) -> None:
     duplicate = client.post("/api/emojis", json=payload, headers=headers)
     assert duplicate.status_code == 400
     assert duplicate.json()["detail"] == "Emoji already exists"
+
+
+def test_emoji_commit_rolls_back_and_normalizes_unique_constraint_races() -> None:
+    class FailingSession:
+        rolled_back = False
+
+        def commit(self) -> None:
+            raise IntegrityError("insert", {}, Exception("unique constraint"))
+
+        def rollback(self) -> None:
+            self.rolled_back = True
+
+    session = FailingSession()
+    with pytest.raises(HTTPException) as exc_info:
+        commit_emoji_change(session)  # type: ignore[arg-type]
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == "Emoji already exists"
+    assert session.rolled_back is True
 
 
 def test_delete_requires_owner(client: TestClient) -> None:

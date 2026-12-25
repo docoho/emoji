@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 from app.core.ratelimit import login_limiter, register_limiter
 from app.db import get_session
 from app.models import User
-from tests.helpers import approve_emoji
+from tests.helpers import approve_emoji, reject_emoji
 
 
 def collection_label(collection: dict) -> str:
@@ -151,6 +151,33 @@ def test_creator_profile_returns_avatar_url(client: TestClient) -> None:
 
     assert profile_response.status_code == 200
     assert profile_response.json()["avatar_url"] == "https://cdn.example.com/avatar.png"
+
+
+def test_profile_collection_counts_exclude_emojis_hidden_by_moderation(
+    client: TestClient,
+) -> None:
+    headers, user_id = register_and_login(client, email="moderated-count@example.com")
+    emoji = create_emoji(client, headers, symbol="🫥", title="Hidden Later")
+    collection = create_collection(client, headers, title="Public Shelf", kind="public")
+    add_response = client.post(
+        f"/api/collections/{collection['id']}/emojis",
+        json={"emoji_id": emoji["id"]},
+        headers=headers,
+    )
+    assert add_response.status_code == 201
+
+    reject_emoji(client, emoji["id"], reason="Hidden after review")
+
+    profile = client.get(f"/api/users/{user_id}").json()
+    assert profile["collections"][0]["emoji_count"] == 0
+
+    listing = client.get("/api/collections").json()
+    listed = next(item for item in listing["items"] if item["id"] == collection["id"])
+    assert listed["emoji_count"] == 0
+
+    detail = client.get(f"/api/collections/{collection['id']}").json()
+    assert detail["emoji_count"] == 0
+    assert detail["emojis"] == []
 
 
 def test_anonymous_viewer_sees_only_public_creator_collections(client: TestClient) -> None:

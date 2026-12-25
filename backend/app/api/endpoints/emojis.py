@@ -9,7 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, col, delete, or_, select
 
 from app.api.deps import get_current_user, get_optional_user
-from app.api.helpers import build_report_item, load_comment_counts, load_like_counts, load_liked_set, load_submitter_names, normalize_keywords
+from app.api.helpers import build_report_item, commit_emoji_change, load_comment_counts, load_like_counts, load_liked_set, load_submitter_names, normalize_keywords
 from app.core.emoji_moderation import (
     EMOJI_STATUS_PENDING,
     apply_public_emoji_filter,
@@ -313,14 +313,7 @@ def create_emoji(
     submission.keyword_list = normalize_keywords(payload.keywords)
 
     session.add(submission)
-    try:
-        session.commit()
-    except IntegrityError as exc:
-        # Concurrent insert raced past the existence check.
-        session.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail="Emoji already exists"
-        ) from exc
+    commit_emoji_change(session)
     session.refresh(submission)
 
     return Emoji(
@@ -365,7 +358,7 @@ def update_emoji(
         submission.keyword_list = normalize_keywords(payload.keywords)
 
     session.add(submission)
-    session.commit()
+    commit_emoji_change(session)
     session.refresh(submission)
 
     comment_counts = load_comment_counts(session, [emoji_id])

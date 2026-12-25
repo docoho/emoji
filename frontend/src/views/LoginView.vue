@@ -4,10 +4,12 @@ import { useRoute, useRouter } from 'vue-router'
 
 import { fetchCurrentUser, loginUser, initiateGoogleLogin } from '../services/api'
 import { useAuth } from '../composables/useAuth'
+import { useToast } from '../composables/useToast'
 
 const router = useRouter()
 const route = useRoute()
 const { setSession } = useAuth()
+const { addToast } = useToast()
 
 const form = reactive({
   email: '',
@@ -41,8 +43,17 @@ const handleSubmit = async (event) => {
     })
 
     const token = tokenResponse.access_token
-    const user = await fetchCurrentUser(token)
-    setSession({ token, user })
+    setSession({ token, user: null })
+    try {
+      const user = await fetchCurrentUser(token)
+      setSession({ token, user })
+    } catch (profileError) {
+      if (profileError.status === 401) throw profileError
+      addToast(
+        'Signed in, but your profile is temporarily unavailable. Your session was kept.',
+        'error',
+      )
+    }
     const redirectTo = typeof route.query.redirect === 'string' ? route.query.redirect : '/'
     router.push(redirectTo)
   } catch (err) {

@@ -4,8 +4,6 @@ FastAPI + SQLModel + SQLite/Alembic 后端，Vue 3 + Vite 前端。用于分享�
 
 ## 技术栈
 
-- 后端：FastAPI、SQLModel、Alembic、SQLite、Redis、PyJWT、Ruff、pytest
-- 前端：Vue 3、Vue Router、Vite
 - 部署：`emoji.undov.com`
 
 ## 常用命令

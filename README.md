@@ -235,8 +235,8 @@ All settings are loaded from `backend/.env` (or environment variables):
 
 ```env
 # Required
-SECRET_KEY=change-me-to-a-random-secret
-OAUTH_STATE_SECRET=change-me-to-another-random-secret
+SECRET_KEY=
+OAUTH_STATE_SECRET=
 
 # Google OAuth2 (optional — required for Google sign-in)
 GOOGLE_CLIENT_ID=
@@ -254,6 +254,10 @@ Generate secure secrets with:
 ```bash
 python3 -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
+
+Production startup requires two different secrets of at least 32 characters and
+rejects the placeholder values used by older setup templates. Development mode
+auto-generates missing secrets for local use.
 
 ---
 

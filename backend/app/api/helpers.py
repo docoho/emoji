@@ -3,11 +3,25 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Optional
 
+from fastapi import HTTPException, status
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, col, select
 
 from app.models import EmojiComment, EmojiLike, EmojiReport, EmojiSubmission, User
 from app.schemas import EmojiReportItem
+
+
+def commit_emoji_change(session: Session) -> None:
+    """Commit an emoji mutation and normalize unique-key races to HTTP 400."""
+    try:
+        session.commit()
+    except IntegrityError as exc:
+        session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Emoji already exists",
+        ) from exc
 
 
 def normalize_keywords(keywords: list[str]) -> list[str]:
@@ -100,6 +114,7 @@ def build_report_item(
 
 __all__ = [
     "build_report_item",
+    "commit_emoji_change",
     "load_comment_counts",
     "load_like_counts",
     "load_liked_set",

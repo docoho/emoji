@@ -5,7 +5,7 @@ from sqlalchemy import func
 from sqlmodel import Session, select
 
 from app.api.deps import get_current_user, get_optional_user
-from app.core.emoji_moderation import apply_public_emoji_filter
+from app.core.emoji_moderation import EMOJI_STATUS_APPROVED, apply_public_emoji_filter
 from app.db import get_session
 from app.models import Collection as CollectionModel, CollectionEmoji, EmojiComment, EmojiLike, EmojiSubmission, User
 from app.schemas import (
@@ -285,7 +285,9 @@ def get_user_profile(
     if collection_ids:
         collection_count_rows = session.exec(
             select(CollectionEmoji.collection_id, func.count().label("cnt"))
+            .join(EmojiSubmission, EmojiSubmission.id == CollectionEmoji.emoji_id)
             .where(CollectionEmoji.collection_id.in_(collection_ids))
+            .where(EmojiSubmission.moderation_status == EMOJI_STATUS_APPROVED)
             .group_by(CollectionEmoji.collection_id)
         ).all()
         collection_counts = {row[0]: row[1] for row in collection_count_rows}

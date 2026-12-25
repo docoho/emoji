@@ -125,11 +125,7 @@ export async function loginUser(payload) {
 
 export async function fetchCurrentUser(token) {
   if (!token) return null
-  try {
-    return await request('/api/auth/me', { token })
-  } catch {
-    return null
-  }
+  return request('/api/auth/me', { token })
 }
 
 export async function updateEmoji(id, payload, token) {
