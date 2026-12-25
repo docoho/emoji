@@ -292,7 +292,7 @@ def test_run_alembic_upgrade_stamps_legacy_db_then_upgrades(tmp_path: Path, monk
         }
         assert "alembic_version" in tables
         version = verify.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-        assert version == "20260711_0001"
+        assert version == "20261225_0001"
     finally:
         verify.close()
 
@@ -321,7 +321,7 @@ def test_run_alembic_upgrade_creates_schema_on_fresh_db(tmp_path: Path, monkeypa
         }
         assert {"alembic_version", "user", "emojisubmission"} <= tables
         version = verify.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-        assert version == "20260711_0001"
+        assert version == "20261225_0001"
     finally:
         verify.close()
 
@@ -401,6 +401,63 @@ def test_unique_emoji_migration_rejects_existing_duplicates(tmp_path: Path) -> N
         assert verify.execute("SELECT COUNT(*) FROM emojisubmission").fetchone()[0] == 2
     finally:
         verify.close()
+
+
+def test_submitter_backfill_requires_evidence_beyond_a_matching_email(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    backend_dir = Path(__file__).resolve().parents[1]
+    db_path = tmp_path / "ownerless-emojis.sqlite3"
+    config = Config(str(backend_dir / "alembic.ini"))
+    config.set_main_option("script_location", str(backend_dir / "alembic"))
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
+    command.upgrade(config, "20260711_0001")
+
+    before, submitted, after = "2026-01-01 00:00:00", "2026-02-01 00:00:00", "2026-03-01 00:00:00"
+    users = [
+        (1, "original@example.com", False, before),
+        (2, "verified@example.com", True, after),
+        (3, "squatter@example.com", False, after),
+        (4, "bystander@example.com", False, before),
+    ]
+    # id, title, submitter_email, submitter_id
+    emojis = [
+        (10, "account predates it", "original@example.com", None),
+        (11, "verified later", "verified@example.com", None),
+        (12, "unverified signup afterwards", "squatter@example.com", None),
+        (13, "no such account", "gone@example.com", None),
+        (14, "no email", None, None),
+        (15, "already owned", "original@example.com", 4),
+    ]
+    connection = sqlite3.connect(db_path)
+    try:
+        connection.executemany(
+            "INSERT INTO user (id, email, email_verified, created_at, updated_at, "
+            "is_active, is_superuser, token_version) VALUES (?, ?, ?, ?, ?, 1, 0, 0)",
+            [(*row, row[3]) for row in users],
+        )
+        connection.executemany(
+            "INSERT INTO emojisubmission (id, symbol, title, submitter_email, submitter_id, "
+            "keywords, created_at, moderation_status) VALUES (?, '🧪', ?, ?, ?, '', ?, 'approved')",
+            [(*row, submitted) for row in emojis],
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    command.upgrade(config, "head")
+
+    verify = sqlite3.connect(db_path)
+    try:
+        owners = dict(verify.execute("SELECT id, submitter_id FROM emojisubmission").fetchall())
+    finally:
+        verify.close()
+    assert owners == {10: 1, 11: 2, 12: None, 13: None, 14: None, 15: 4}
+    # Operators need the leftovers listed, but emails must stay out of the logs.
+    logs = capsys.readouterr().err
+    assert "Assigned an owner to 2 legacy" in logs
+    assert "ids=[12, 13, 14]" in logs
+    assert "@example.com" not in logs
 
 
 @pytest.mark.parametrize(

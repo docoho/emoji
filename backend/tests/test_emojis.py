@@ -5,7 +5,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.api.helpers import commit_emoji_change
 from app.models import EmojiSubmission
-from tests.helpers import approve_emoji, test_session as db_session
+from tests.helpers import test_session as db_session
 
 
 def auth_headers(client: TestClient, email: str = "emoji@example.com") -> dict[str, str]:
@@ -119,29 +119,31 @@ def test_delete_requires_owner(client: TestClient) -> None:
     assert all(item["id"] != emoji_id for item in items)
 
 
-def test_delete_for_legacy_entries_with_matching_email(client: TestClient) -> None:
-    headers = auth_headers(client, email="legacy@example.com")
-
-    # create submission then manually clear submitter_id to mimic legacy data
-    response = client.post(
-        "/api/emojis",
-        headers=headers,
-        json={"symbol": "🧠", "title": "Brain", "keywords": ["smart"]},
-    )
-    emoji_id = response.json()["id"]
-    approve_emoji(client, emoji_id)
-
+def test_matching_email_does_not_grant_ownership_of_legacy_entries(client: TestClient) -> None:
+    """Registration doesn't verify emails, so an address must not prove ownership."""
     with db_session(client) as session:
-        submission = session.get(EmojiSubmission, emoji_id)
-        assert submission is not None
-        submission.submitter_id = None
-        session.add(submission)
+        legacy = EmojiSubmission(
+            symbol="🧠",
+            title="Brain",
+            submitter_email="victim@example.com",
+            submitter_id=None,
+            moderation_status="approved",
+        )
+        session.add(legacy)
         session.commit()
+        emoji_id = legacy.id
 
-    list_response = client.get("/api/emojis", headers=headers)
-    item = next(item for item in list_response.json()["items"] if item["id"] == emoji_id)
-    assert item["submitter_id"] is None
-    assert item["can_delete"] is True
+    headers = auth_headers(client, email="victim@example.com")
+    payload = {"title": "Hijacked"}
 
-    delete_response = client.delete(f"/api/emojis/{emoji_id}", headers=headers)
-    assert delete_response.status_code == 204
+    assert client.put(f"/api/emojis/{emoji_id}", json=payload, headers=headers).status_code == 403
+    assert client.delete(f"/api/emojis/{emoji_id}", headers=headers).status_code == 403
+    creator_url = f"/api/creator/emojis/{emoji_id}"
+    assert client.put(creator_url, json=payload, headers=headers).status_code == 404
+    assert client.post(f"{creator_url}/submit", headers=headers).status_code == 404
+    assert client.post(f"{creator_url}/duplicate", headers=headers).status_code == 404
+    assert client.get("/api/creator/emojis", headers=headers).json()["total"] == 0
+    assert client.get("/api/creator/analytics", headers=headers).json()["approved_count"] == 0
+
+    [item] = client.get("/api/emojis", headers=headers).json()["items"]
+    assert (item["title"], item["can_delete"]) == ("Brain", False)

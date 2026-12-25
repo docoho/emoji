@@ -114,11 +114,9 @@ def load_liked_set(session: Session, current_user: Optional[User], emoji_ids: li
 
 
 def can_manage_submission(submission: EmojiSubmission, current_user: Optional[User]) -> bool:
-    if current_user is None:
-        return False
-    if submission.submitter_id == current_user.id:
-        return True
-    return submission.submitter_id is None and submission.submitter_email == current_user.email
+    # Never fall back to submitter_email: registration doesn't verify addresses, so
+    # anyone could claim an ownerless submission by signing up with its email.
+    return current_user is not None and submission.submitter_id == current_user.id
 
 
 def build_emoji_items(

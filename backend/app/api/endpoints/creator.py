@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from sqlalchemy import and_, func, or_
+from sqlalchemy import func
 from sqlmodel import Session, select
 
 from app.api.deps import get_current_user
@@ -36,16 +36,6 @@ from app.schemas import (
 router = APIRouter(prefix="/creator", tags=["creator"])
 
 
-def _owner_clause(current_user: User):
-    return or_(
-        EmojiSubmission.submitter_id == current_user.id,
-        and_(
-            EmojiSubmission.submitter_id.is_(None),
-            EmojiSubmission.submitter_email == current_user.email,
-        ),
-    )
-
-
 def _find_duplicate(
     session: Session,
     *,
@@ -70,7 +60,7 @@ def _get_owned_submission_or_404(
     submission = session.exec(
         select(EmojiSubmission).where(
             EmojiSubmission.id == emoji_id,
-            _owner_clause(current_user),
+            EmojiSubmission.submitter_id == current_user.id,
         )
     ).first()
     if submission is None:
@@ -102,11 +92,12 @@ def list_creator_emojis(
     if status_filter is not None and status_filter not in EMOJI_MODERATION_STATUSES:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid emoji status")
 
-    base_query = select(EmojiSubmission).where(_owner_clause(current_user))
+    owned = EmojiSubmission.submitter_id == current_user.id
+    base_query = select(EmojiSubmission).where(owned)
     if status_filter is not None:
         base_query = base_query.where(EmojiSubmission.moderation_status == status_filter)
 
-    count_query = select(func.count()).select_from(EmojiSubmission).where(_owner_clause(current_user))
+    count_query = select(func.count()).select_from(EmojiSubmission).where(owned)
     if status_filter is not None:
         count_query = count_query.where(EmojiSubmission.moderation_status == status_filter)
     total = int(session.exec(count_query).one())
@@ -222,7 +213,7 @@ def get_creator_analytics(
     session: Session = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ) -> CreatorAnalyticsResponse:
-    owner = _owner_clause(current_user)
+    owner = EmojiSubmission.submitter_id == current_user.id
 
     status_rows = session.exec(
         select(EmojiSubmission.moderation_status, func.count())

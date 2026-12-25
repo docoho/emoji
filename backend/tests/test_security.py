@@ -818,6 +818,8 @@ def test_oauth_refuses_silent_merge_with_password_account(client: TestClient, mo
     assert "error=" in location
     # Specific message from the takeover-refusal path:
     assert "already+exists" in location or "already exists" in location
+    # It must point at a recovery path that exists; there is no account linking.
+    assert "Forgot+password" in location
 
     # Confirm the victim's record was NOT mutated
     refreshed = next(client.app.dependency_overrides[get_session]()).get(User, victim_id)

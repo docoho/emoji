@@ -183,7 +183,7 @@ async def google_oauth_callback(
                     {
                         "error": (
                             "An account with this email already exists. "
-                            "Please sign in with your password first, then link your Google account."
+                            "Sign in with your password, or use Forgot password to regain access."
                         )
                     }
                 )
