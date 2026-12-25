@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from typing import Optional
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response, status
 from fastapi.responses import RedirectResponse
@@ -56,6 +56,18 @@ def _clear_state_cookie(response: Response) -> None:
         key=OAUTH_STATE_COOKIE_NAME,
         path=_state_cookie_path(),
     )
+
+
+def _should_sync_avatar(user: User, *, already_linked: bool) -> bool:
+    """Refresh pictures that came from Google; never override the user's choice.
+
+    An empty avatar is only filled when the account is first linked. After that,
+    empty means the user cleared it.
+    """
+    if not user.avatar_url:
+        return not already_linked
+    host = urlparse(user.avatar_url).hostname or ""
+    return host.endswith(".googleusercontent.com")
 
 
 @router.post("/google/login", response_model=OAuthLoginInitiateResponse)
@@ -186,7 +198,8 @@ async def google_oauth_callback(
             existing_user.google_id = google_id
             existing_user.oauth_provider = "google"
             existing_user.email_verified = True
-            existing_user.avatar_url = picture
+            if picture and _should_sync_avatar(existing_user, already_linked=already_linked):
+                existing_user.avatar_url = picture
 
             # Update display name if not set
             if not existing_user.display_name and name:

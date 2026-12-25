@@ -50,7 +50,7 @@ watch(
 const handleSubmit = () => {
   emit('submit', {
     name: form.name.trim(),
-    description: form.description.trim() || undefined,
+    description: form.description.trim() || null,
     kind: form.kind,
   })
 }

@@ -9,14 +9,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, col, or_, select
 
 from app.api.deps import get_current_user, get_optional_user
+from app.api.helpers import build_emoji_items, provided_changes
 from app.core.emoji_moderation import EMOJI_STATUS_APPROVED, apply_public_emoji_filter, is_public_emoji
 from app.core.ratelimit import content_create_limiter
 from app.db import get_session
 from app.models import (
     Collection as CollectionModel,
     CollectionEmoji,
-    EmojiComment,
-    EmojiLike,
     EmojiSubmission,
     User,
 )
@@ -156,73 +155,7 @@ def _load_collection_emojis(
 
     submissions = session.exec(query).all()
 
-    emoji_ids = [submission.id for submission in submissions]
-    like_counts: dict[int, int] = {}
-    comment_counts: dict[int, int] = {}
-    if emoji_ids:
-        like_rows = session.exec(
-            select(EmojiLike.emoji_id, func.count().label("cnt"))
-            .where(EmojiLike.emoji_id.in_(emoji_ids))
-            .group_by(EmojiLike.emoji_id)
-        ).all()
-        like_counts = {row[0]: row[1] for row in like_rows}
-        comment_rows = session.exec(
-            select(EmojiComment.emoji_id, func.count().label("cnt"))
-            .where(
-                EmojiComment.emoji_id.in_(emoji_ids),
-                EmojiComment.deleted_at.is_(None),
-            )
-            .group_by(EmojiComment.emoji_id)
-        ).all()
-        comment_counts = {row[0]: row[1] for row in comment_rows}
-
-    liked_set: set[int] = set()
-    if current_user is not None and emoji_ids:
-        liked_rows = session.exec(
-            select(EmojiLike.emoji_id).where(
-                EmojiLike.user_id == current_user.id,
-                EmojiLike.emoji_id.in_(emoji_ids),
-            )
-        ).all()
-        liked_set = set(liked_rows)
-
-    submitter_ids = {submission.submitter_id for submission in submissions if submission.submitter_id}
-    submitter_names: dict[int, str | None] = {}
-    if submitter_ids:
-        user_rows = session.exec(
-            select(User.id, User.display_name).where(User.id.in_(submitter_ids))
-        ).all()
-        submitter_names = {row[0]: row[1] for row in user_rows}
-
-    emojis: list[Emoji] = []
-    for submission in submissions:
-        can_delete = False
-        if current_user is not None:
-            if submission.submitter_id == current_user.id:
-                can_delete = True
-            elif submission.submitter_id is None and submission.submitter_email == current_user.email:
-                can_delete = True
-        emojis.append(
-            Emoji(
-                id=submission.id,
-                symbol=submission.symbol,
-                title=submission.title,
-                description=submission.description,
-                category=submission.category,
-                keywords=submission.keyword_list,
-                can_delete=can_delete,
-                like_count=like_counts.get(submission.id, 0),
-                comment_count=comment_counts.get(submission.id, 0),
-                is_liked=submission.id in liked_set,
-                submitter_id=submission.submitter_id,
-                submitter_name=submitter_names.get(submission.submitter_id)
-                if submission.submitter_id
-                else None,
-                moderation_status=submission.moderation_status,
-            )
-        )
-
-    return emojis
+    return build_emoji_items(session, submissions, current_user=current_user)
 
 
 def _get_collection_or_404(session: Session, collection_id: int) -> CollectionModel:
@@ -414,18 +347,18 @@ def update_collection(
     collection = _get_collection_or_404(session, collection_id)
     _require_owner(collection, current_user)
 
-    if payload.name is not None:
-        collection.name = payload.name
-    if payload.description is not None:
-        collection.description = payload.description
-    if payload.kind is not None:
-        collection.kind = payload.kind
+    for name, value in provided_changes(payload, nullable={"description"}).items():
+        setattr(collection, name, value)
 
     collection.touch()
     session.add(collection)
     session.commit()
     session.refresh(collection)
-    return _collection_response(collection, owner_name=current_user.display_name)
+    return _collection_response(
+        collection,
+        emoji_count=_count_collection_emojis(session, collection_id),
+        owner_name=current_user.display_name,
+    )
 
 
 @router.delete("/collections/{collection_id}", status_code=status.HTTP_204_NO_CONTENT)

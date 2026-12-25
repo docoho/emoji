@@ -234,6 +234,47 @@ def test_profile_update_only_changes_authenticated_user_and_profile_exposes_bio(
     assert other_profile.json()["bio"] is None
 
 
+def test_profile_fields_can_be_cleared_without_touching_omitted_ones(client: TestClient) -> None:
+    headers, user_id = register_and_login(client, "profile-clear@example.com", display_name="Keep Me")
+    filled = client.patch(
+        "/api/users/me",
+        json={"avatar_url": "https://cdn.example.com/me.png", "bio": "Hello"},
+        headers=headers,
+    )
+    assert filled.status_code == 200
+
+    # The API accepts both an explicit null and a blank string as "clear this".
+    cleared = client.patch("/api/users/me", json={"avatar_url": None, "bio": "  "}, headers=headers)
+
+    assert cleared.status_code == 200
+    assert cleared.json()["avatar_url"] is None
+    assert cleared.json()["bio"] is None
+    assert cleared.json()["display_name"] == "Keep Me"
+    profile = client.get(f"/api/users/{user_id}").json()
+    assert (profile["avatar_url"], profile["bio"]) == (None, None)
+
+
+def test_creator_update_and_submit_share_content_rate_limit(client: TestClient) -> None:
+    headers, _ = register_and_login(client, "creator-limit@example.com")
+    draft = create_creator_emoji(client, headers, symbol="🚦", title="Limited", intent="draft")
+
+    # The create above spent 1 of the 10 requests allowed per minute.
+    for revision in range(9):
+        response = client.put(
+            f"/api/creator/emojis/{draft['id']}",
+            json={"description": f"Rev {revision}"},
+            headers=headers,
+        )
+        assert response.status_code == 200
+
+    update = client.put(
+        f"/api/creator/emojis/{draft['id']}", json={"description": "Overflow"}, headers=headers
+    )
+    submit = client.post(f"/api/creator/emojis/{draft['id']}/submit", headers=headers)
+    assert update.status_code == 429
+    assert submit.status_code == 429
+
+
 def test_creator_analytics_counts_statuses_and_top_emojis(client: TestClient) -> None:
     headers, _ = register_and_login(client, "analytics@example.com")
 

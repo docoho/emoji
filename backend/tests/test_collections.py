@@ -199,6 +199,23 @@ def test_collection_crud_requires_auth_and_owner(client: TestClient) -> None:
     assert missing_after_delete.status_code == 404
 
 
+def test_collection_update_reports_emoji_count_and_clears_description(client: TestClient) -> None:
+    headers = auth_headers(client, email="collection-update@example.com")
+    emoji = create_emoji(client, headers)
+    collection = create_collection(client, headers, title="Shelf", description="Old notes")
+    add_emoji_to_collection(client, emoji["id"], collection["id"], headers)
+    url = f"/api/collections/{collection['id']}"
+
+    renamed = client.put(url, json={"name": "Renamed"}, headers=headers).json()
+    assert renamed["emoji_count"] == 1
+    assert renamed["description"] == "Old notes"
+
+    cleared = client.put(url, json={"name": None, "description": None}, headers=headers)
+    assert cleared.status_code == 200
+    assert cleared.json()["description"] is None
+    assert cleared.json()["name"] == "Renamed"
+
+
 def test_duplicate_add_and_remove_are_idempotent(client: TestClient) -> None:
     headers = auth_headers(client, email="idempotent@example.com")
     emoji = create_emoji(client, headers, symbol="🎯", title="Target")

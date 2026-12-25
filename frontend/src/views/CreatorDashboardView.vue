@@ -216,6 +216,13 @@ const handleDeleteItem = async (emoji) => {
 }
 
 const saveProfile = async () => {
+  // Blank fields clear the stored value, so never save a form that was not
+  // populated from the current profile.
+  if (!user.value) {
+    addToast('Your profile has not loaded yet. Refresh the page and try again.', 'error')
+    return
+  }
+
   savingProfile.value = true
   try {
     const updatedUser = await updateCurrentUserProfile(

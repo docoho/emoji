@@ -7,14 +7,19 @@ from sqlalchemy import and_, func, or_
 from sqlmodel import Session, select
 
 from app.api.deps import get_current_user
-from app.api.helpers import commit_emoji_change, load_comment_counts, load_like_counts, normalize_keywords
+from app.api.helpers import (
+    apply_emoji_update,
+    build_emoji_item,
+    build_emoji_items,
+    commit_emoji_change,
+    normalize_keywords,
+)
 from app.core.emoji_moderation import (
     EMOJI_MODERATION_STATUSES,
     EMOJI_STATUS_APPROVED,
     EMOJI_STATUS_DRAFT,
     EMOJI_STATUS_PENDING,
     EMOJI_STATUS_REJECTED,
-    reset_moderation_on_edit,
 )
 from app.core.ratelimit import content_create_limiter
 from app.db import get_session
@@ -73,38 +78,6 @@ def _get_owned_submission_or_404(
     return submission
 
 
-def _build_emoji(
-    submission: EmojiSubmission,
-    *,
-    current_user: User,
-    like_count: int = 0,
-    comment_count: int = 0,
-) -> Emoji:
-    can_delete = False
-    if submission.submitter_id == current_user.id:
-        can_delete = True
-    elif submission.submitter_id is None and submission.submitter_email == current_user.email:
-        can_delete = True
-
-    return Emoji(
-        id=submission.id or 0,
-        symbol=submission.symbol,
-        title=submission.title,
-        description=submission.description,
-        category=submission.category,
-        keywords=submission.keyword_list,
-        can_delete=can_delete,
-        like_count=like_count,
-        comment_count=comment_count,
-        is_liked=False,
-        created_at=submission.created_at,
-        submitter_id=submission.submitter_id,
-        submitter_name=current_user.display_name,
-        moderation_status=submission.moderation_status,  # type: ignore[arg-type]
-        moderation_reason=submission.moderation_reason,
-    )
-
-
 def _next_duplicate_title(session: Session, *, symbol: str, title: str) -> str:
     first_copy = f"{title} (Copy)"
     if _find_duplicate(session, symbol=symbol, title=first_copy) is None:
@@ -140,18 +113,7 @@ def list_creator_emojis(
 
     query = base_query.order_by(EmojiSubmission.created_at.desc(), EmojiSubmission.id.desc())
     submissions = session.exec(query.offset(offset).limit(limit)).all()
-    emoji_ids = [submission.id for submission in submissions if submission.id is not None]
-    like_counts = load_like_counts(session, emoji_ids)
-    comment_counts = load_comment_counts(session, emoji_ids)
-    items = [
-        _build_emoji(
-            submission,
-            current_user=current_user,
-            like_count=like_counts.get(submission.id or 0, 0),
-            comment_count=comment_counts.get(submission.id or 0, 0),
-        )
-        for submission in submissions
-    ]
+    items = build_emoji_items(session, submissions, current_user=current_user)
     return CreatorEmojiListResponse(items=items, total=total, limit=limit, offset=offset)
 
 
@@ -179,54 +141,39 @@ def create_creator_emoji(
     session.add(submission)
     commit_emoji_change(session)
     session.refresh(submission)
-    return _build_emoji(submission, current_user=current_user)
+    return build_emoji_item(session, submission, current_user=current_user)
 
 
 @router.put("/emojis/{emoji_id}", response_model=Emoji)
 def update_creator_emoji(
     emoji_id: int,
     payload: EmojiUpdate,
+    request: Request,
     session: Session = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ) -> Emoji:
+    content_create_limiter.check(request)
     submission = _get_owned_submission_or_404(session, emoji_id, current_user)
     next_symbol = payload.symbol if payload.symbol is not None else submission.symbol
     next_title = payload.title if payload.title is not None else submission.title
     if _find_duplicate(session, symbol=next_symbol, title=next_title, exclude_id=emoji_id) is not None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Emoji already exists")
 
-    reset_moderation_on_edit(submission, payload)
-
-    if payload.symbol is not None:
-        submission.symbol = payload.symbol
-    if payload.title is not None:
-        submission.title = payload.title
-    if payload.description is not None:
-        submission.description = payload.description
-    if payload.category is not None:
-        submission.category = payload.category
-    if payload.keywords is not None:
-        submission.keyword_list = normalize_keywords(payload.keywords)
-
+    apply_emoji_update(submission, payload)
     session.add(submission)
     commit_emoji_change(session)
     session.refresh(submission)
-    like_counts = load_like_counts(session, [emoji_id])
-    comment_counts = load_comment_counts(session, [emoji_id])
-    return _build_emoji(
-        submission,
-        current_user=current_user,
-        like_count=like_counts.get(emoji_id, 0),
-        comment_count=comment_counts.get(emoji_id, 0),
-    )
+    return build_emoji_item(session, submission, current_user=current_user)
 
 
 @router.post("/emojis/{emoji_id}/submit", response_model=Emoji)
 def submit_creator_emoji(
     emoji_id: int,
+    request: Request,
     session: Session = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ) -> Emoji:
+    content_create_limiter.check(request)
     submission = _get_owned_submission_or_404(session, emoji_id, current_user)
     if submission.moderation_status not in (EMOJI_STATUS_DRAFT, EMOJI_STATUS_REJECTED):
         raise HTTPException(
@@ -241,7 +188,7 @@ def submit_creator_emoji(
     session.add(submission)
     session.commit()
     session.refresh(submission)
-    return _build_emoji(submission, current_user=current_user)
+    return build_emoji_item(session, submission, current_user=current_user)
 
 
 @router.post("/emojis/{emoji_id}/duplicate", response_model=Emoji, status_code=status.HTTP_201_CREATED)
@@ -267,7 +214,7 @@ def duplicate_creator_emoji(
     session.add(duplicate)
     commit_emoji_change(session)
     session.refresh(duplicate)
-    return _build_emoji(duplicate, current_user=current_user)
+    return build_emoji_item(session, duplicate, current_user=current_user)
 
 
 @router.get("/analytics", response_model=CreatorAnalyticsResponse)
@@ -308,25 +255,13 @@ def get_creator_analytics(
         .limit(3)
     ).all()
 
-    top_ids = [s.id for s in top_submissions if s.id is not None]
-    top_like_counts = load_like_counts(session, top_ids)
-    top_comment_counts = load_comment_counts(session, top_ids)
-
     return CreatorAnalyticsResponse(
         draft_count=counts.get(EMOJI_STATUS_DRAFT, 0),
         pending_count=counts.get(EMOJI_STATUS_PENDING, 0),
         approved_count=counts.get(EMOJI_STATUS_APPROVED, 0),
         rejected_count=counts.get(EMOJI_STATUS_REJECTED, 0),
         total_likes_received=total_likes,
-        top_emojis=[
-            _build_emoji(
-                s,
-                current_user=current_user,
-                like_count=top_like_counts.get(s.id or 0, 0),
-                comment_count=top_comment_counts.get(s.id or 0, 0),
-            )
-            for s in top_submissions
-        ],
+        top_emojis=build_emoji_items(session, top_submissions, current_user=current_user),
     )
 
 

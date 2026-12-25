@@ -5,12 +5,12 @@ from sqlalchemy import func
 from sqlmodel import Session, select
 
 from app.api.deps import get_current_user, get_optional_user
+from app.api.helpers import build_emoji_items, provided_changes
 from app.core.emoji_moderation import EMOJI_STATUS_APPROVED, apply_public_emoji_filter
 from app.db import get_session
-from app.models import Collection as CollectionModel, CollectionEmoji, EmojiComment, EmojiLike, EmojiSubmission, User
+from app.models import Collection as CollectionModel, CollectionEmoji, EmojiLike, EmojiSubmission, User
 from app.schemas import (
     Collection,
-    Emoji,
     UserMeUpdate,
     UserProfile,
     UserProfileAchievement,
@@ -28,12 +28,9 @@ def update_current_user(
     session: Session = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ) -> UserPublic:
-    if payload.display_name is not None:
-        current_user.display_name = payload.display_name
-    if payload.avatar_url is not None:
-        current_user.avatar_url = payload.avatar_url
-    if payload.bio is not None:
-        current_user.bio = payload.bio
+    changes = provided_changes(payload, nullable={"display_name", "avatar_url", "bio"})
+    for name, value in changes.items():
+        setattr(current_user, name, value)
     current_user.touch()
     session.add(current_user)
     session.commit()
@@ -59,35 +56,6 @@ def _build_collection_item(
         created_at=collection.created_at,
         updated_at=collection.updated_at,
         emojis=[],
-    )
-
-
-def _build_emoji_item(
-    *,
-    submission: EmojiSubmission,
-    user_id: int,
-    owner_name: Optional[str],
-    current_user: Optional[User],
-    like_counts: dict[int, int],
-    comment_counts: dict[int, int],
-    liked_set: set[int],
-) -> Emoji:
-    can_delete = bool(current_user is not None and submission.submitter_id == current_user.id)
-    submission_id = submission.id or 0
-    return Emoji(
-        id=submission_id,
-        symbol=submission.symbol,
-        title=submission.title,
-        description=submission.description,
-        category=submission.category,
-        keywords=submission.keyword_list,
-        can_delete=can_delete,
-        like_count=like_counts.get(submission_id, 0),
-        comment_count=comment_counts.get(submission_id, 0),
-        is_liked=submission_id in liked_set,
-        submitter_id=user_id,
-        submitter_name=owner_name,
-        moderation_status=submission.moderation_status,
     )
 
 
@@ -236,38 +204,14 @@ def get_user_profile(
         .offset(emoji_offset)
     ).all()
 
-    page_ids = [s.id for s in submissions if s.id is not None]
-    top_id = top_submission.id if top_submission else None
-    all_display_ids = list(set(page_ids) | ({top_id} if top_id is not None else set()))
-
-    like_counts: dict[int, int] = {}
-    comment_counts: dict[int, int] = {}
-    if all_display_ids:
-        count_rows = session.exec(
-            select(EmojiLike.emoji_id, func.count().label("cnt"))
-            .where(EmojiLike.emoji_id.in_(all_display_ids))
-            .group_by(EmojiLike.emoji_id)
-        ).all()
-        like_counts = {row[0]: row[1] for row in count_rows}
-        comment_rows = session.exec(
-            select(EmojiComment.emoji_id, func.count().label("cnt"))
-            .where(
-                EmojiComment.emoji_id.in_(all_display_ids),
-                EmojiComment.deleted_at.is_(None),
-            )
-            .group_by(EmojiComment.emoji_id)
-        ).all()
-        comment_counts = {row[0]: row[1] for row in comment_rows}
-
-    liked_set: set[int] = set()
-    if current_user and all_display_ids:
-        liked_rows = session.exec(
-            select(EmojiLike.emoji_id).where(
-                EmojiLike.user_id == current_user.id,
-                EmojiLike.emoji_id.in_(all_display_ids),
-            )
-        ).all()
-        liked_set = set(liked_rows)
+    # Shape the page and the top emoji together so both share one set of queries.
+    page_items = build_emoji_items(
+        session,
+        [*submissions, *([top_submission] if top_submission is not None else [])],
+        current_user=current_user,
+    )
+    emojis = page_items[: len(submissions)]
+    top_emoji = page_items[-1] if top_submission is not None else None
 
     # --- Collections ---
     all_collections = session.exec(
@@ -300,31 +244,6 @@ def get_user_profile(
         )
         for collection in visible_collections
     ]
-
-    emojis = [
-        _build_emoji_item(
-            submission=submission,
-            user_id=user_id,
-            owner_name=user.display_name,
-            current_user=current_user,
-            like_counts=like_counts,
-            comment_counts=comment_counts,
-            liked_set=liked_set,
-        )
-        for submission in submissions
-    ]
-
-    top_emoji = None
-    if top_submission is not None:
-        top_emoji = _build_emoji_item(
-            submission=top_submission,
-            user_id=user_id,
-            owner_name=user.display_name,
-            current_user=current_user,
-            like_counts=like_counts,
-            comment_counts=comment_counts,
-            liked_set=liked_set,
-        )
 
     recent_public_collections = [
         _build_collection_item(

@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from unittest.mock import patch
 
+import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
@@ -823,6 +824,81 @@ def test_oauth_refuses_silent_merge_with_password_account(client: TestClient, mo
     assert refreshed is not None
     assert refreshed.google_id is None
     assert refreshed.oauth_provider is None
+
+
+GOOGLE_PICTURE = "https://lh3.googleusercontent.com/a/new"
+
+
+@pytest.mark.parametrize(
+    ("google_id", "current_avatar", "expected_avatar"),
+    [
+        pytest.param(
+            "avatar-google-id",
+            "https://cdn.example.com/custom.png",
+            "https://cdn.example.com/custom.png",
+            id="custom-avatar-is-kept",
+        ),
+        pytest.param("avatar-google-id", None, None, id="cleared-avatar-stays-cleared"),
+        pytest.param(
+            "avatar-google-id",
+            "https://lh3.googleusercontent.com/a/old",
+            GOOGLE_PICTURE,
+            id="google-avatar-is-refreshed",
+        ),
+        pytest.param(None, None, GOOGLE_PICTURE, id="first-link-fills-empty-avatar"),
+    ],
+)
+def test_oauth_login_only_syncs_google_owned_avatars(
+    client: TestClient, monkeypatch, google_id, current_avatar, expected_avatar
+) -> None:
+    from app.api.endpoints import oauth as oauth_module
+    from app.core.oauth import (
+        OAUTH_STATE_COOKIE_NAME,
+        create_oauth_state_token,
+        generate_state_nonce,
+    )
+    from app.models import User
+    from tests.helpers import test_session
+
+    with test_session(client) as session:
+        user = User(email="avatar@example.com", google_id=google_id, avatar_url=current_avatar)
+        session.add(user)
+        session.commit()
+        user_id = user.id
+
+    async def fake_exchange(code):
+        return {"access_token": "fake-google-access-token"}
+
+    async def fake_userinfo(token):
+        return {
+            "id": "avatar-google-id",
+            "email": "avatar@example.com",
+            "verified_email": True,
+            "name": "Avatar Owner",
+            "picture": GOOGLE_PICTURE,
+        }
+
+    monkeypatch.setattr(oauth_module, "exchange_code_for_token", fake_exchange)
+    monkeypatch.setattr(oauth_module, "get_google_user_info", fake_userinfo)
+
+    nonce = generate_state_nonce()
+    client.cookies.set(OAUTH_STATE_COOKIE_NAME, nonce)
+    try:
+        resp = client.get(
+            "/api/auth/oauth/google/callback",
+            params={"code": "fake-code", "state": create_oauth_state_token("/", nonce=nonce)},
+            follow_redirects=False,
+        )
+    finally:
+        client.cookies.clear()
+
+    assert resp.status_code == 302
+    assert "code=" in resp.headers["location"]
+    with test_session(client) as session:
+        refreshed = session.get(User, user_id)
+        assert refreshed is not None
+        assert refreshed.avatar_url == expected_avatar
+        assert refreshed.google_id == "avatar-google-id"
 
 
 def test_oauth_callback_rejects_missing_state_cookie(client: TestClient, monkeypatch) -> None:
