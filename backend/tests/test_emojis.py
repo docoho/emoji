@@ -4,7 +4,8 @@ from fastapi.testclient import TestClient
 from sqlalchemy.exc import IntegrityError
 
 from app.api.helpers import commit_emoji_change
-from tests.helpers import approve_emoji
+from app.models import EmojiSubmission
+from tests.helpers import approve_emoji, test_session as db_session
 
 
 def auth_headers(client: TestClient, email: str = "emoji@example.com") -> dict[str, str]:
@@ -130,20 +131,17 @@ def test_delete_for_legacy_entries_with_matching_email(client: TestClient) -> No
     emoji_id = response.json()["id"]
     approve_emoji(client, emoji_id)
 
-    from app.db import engine
-    from app.models import EmojiSubmission
-    from sqlalchemy import text
-
-    table_name = EmojiSubmission.__table__.name
-    with engine.begin() as connection:
-        connection.execute(
-            text(f"UPDATE {table_name} SET submitter_id = NULL WHERE id = :id"),
-            {"id": emoji_id},
-        )
+    with db_session(client) as session:
+        submission = session.get(EmojiSubmission, emoji_id)
+        assert submission is not None
+        submission.submitter_id = None
+        session.add(submission)
+        session.commit()
 
     list_response = client.get("/api/emojis", headers=headers)
-    items = list_response.json()["items"]
-    assert any(item["id"] == emoji_id and item["can_delete"] for item in items)
+    item = next(item for item in list_response.json()["items"] if item["id"] == emoji_id)
+    assert item["submitter_id"] is None
+    assert item["can_delete"] is True
 
     delete_response = client.delete(f"/api/emojis/{emoji_id}", headers=headers)
     assert delete_response.status_code == 204

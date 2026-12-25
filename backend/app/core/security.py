@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import secrets
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from typing import Any, Optional
 
 import bcrypt
@@ -43,6 +45,23 @@ def _classify_password(
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
     return _classify_password(plain_password, hashed_password)[0]
+
+
+@lru_cache(maxsize=1)
+def _dummy_password_hash() -> str:
+    return hash_password(secrets.token_urlsafe(16))
+
+
+def verify_login_password(plain_password: str, hashed_password: Optional[str]) -> bool:
+    """Verify a login attempt, doing equal work when there is no password to check.
+
+    Pass None for unknown or OAuth-only accounts. Skipping bcrypt for those would
+    make them answer measurably faster and reveal which emails have a password.
+    """
+    if hashed_password is None:
+        verify_password(plain_password, _dummy_password_hash())
+        return False
+    return verify_password(plain_password, hashed_password)
 
 
 def password_needs_rehash(plain_password: str, hashed_password: str) -> bool:
@@ -94,6 +113,7 @@ __all__ = [
     "decode_token",
     "hash_password",
     "password_needs_rehash",
+    "verify_login_password",
     "verify_password",
     "create_password_reset_token",
     "verify_password_reset_token",

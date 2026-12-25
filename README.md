@@ -17,7 +17,7 @@ A full-stack web application for sharing and curating emojis. Users can browse t
 | 🔍 **Search & Filter** | Filter by category, search by keyword, sort by date or popularity |
 | 👤 **Public Profiles** | Browse a creator's public page and their submissions |
 | 🔁 **Password Reset** | Token-based reset flow via email (MailerSend) |
-| 🛡️ **Rate Limiting** | Per-IP rate limiting on security-sensitive endpoints |
+| 🛡️ **Rate Limiting** | Per-IP rate limiting on security-sensitive endpoints, plus a per-account limit on failed logins |
 
 ---
 
@@ -53,7 +53,7 @@ emoji/
 │   │   │   ├── security.py     # bcrypt hashing, JWT encode/decode
 │   │   │   ├── oauth.py        # Google OAuth2 state generation/validation
 │   │   │   ├── oauth_codes.py  # In-memory one-time auth code store (30 s TTL)
-│   │   │   ├── ratelimit.py    # In-memory per-IP rate limiter
+│   │   │   ├── ratelimit.py    # Per-IP / per-account rate limiter (memory or Redis)
 │   │   │   └── email.py        # Password-reset email (MailerSend)
 │   │   ├── models/
 │   │   │   ├── user.py         # User table (OAuth fields + token_version)
@@ -247,6 +247,10 @@ FRONTEND_URL=http://localhost:5173
 # MailerSend (optional — required for password-reset emails)
 MAILERSEND_API_KEY=
 MAIL_FROM=
+
+# Reverse proxies in front of the app: addresses or CIDR ranges, as a JSON list.
+# List every hop, or all users behind a missing one share a single rate limit.
+TRUSTED_PROXY_IPS=["127.0.0.1", "::1"]
 ```
 
 Generate secure secrets with:

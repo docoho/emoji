@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from collections.abc import Generator
 
 import pytest
@@ -7,10 +8,20 @@ from fastapi.testclient import TestClient
 from sqlmodel import Session, SQLModel, create_engine
 from sqlalchemy.pool import StaticPool
 
+# Must be set before anything imports app settings: environment variables win over
+# backend/.env, so no test can reach the real app.db, Redis, or mail account.
+os.environ.update(
+    ENVIRONMENT="development",
+    DATABASE_URL="sqlite://",
+    REDIS_URL="",
+    MAILERSEND_API_KEY="",
+)
+
 from app.core.ratelimit import (
     comment_limiter,
     content_create_limiter,
     like_limiter,
+    login_account_limiter,
     login_limiter,
     password_reset_limiter,
     register_limiter,
@@ -25,12 +36,24 @@ import app.models  # noqa: F401
 @pytest.fixture(autouse=True)
 def _reset_rate_limiters() -> None:
     login_limiter.reset()
+    login_account_limiter.reset()
     register_limiter.reset()
     password_reset_limiter.reset()
     content_create_limiter.reset()
     comment_limiter.reset()
     report_limiter.reset()
     like_limiter.reset()
+
+
+@pytest.fixture(autouse=True)
+def sent_reset_emails(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+    """Capture (recipient, token) pairs instead of calling the mail provider."""
+    sent: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        "app.api.endpoints.auth.send_reset_email",
+        lambda to_email, reset_token: sent.append((to_email, reset_token)),
+    )
+    return sent
 
 
 @pytest.fixture()

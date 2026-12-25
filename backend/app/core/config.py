@@ -1,7 +1,9 @@
 import secrets
 from functools import lru_cache
+from ipaddress import ip_network
 from typing import Literal
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -17,6 +19,8 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///./app.db"
     cors_origins: list[str] = ["http://localhost:5173"]
     redis_url: str = ""
+    # Addresses or CIDR ranges of the proxies in front of the app. List every hop:
+    # a missing one makes all of its users share a single rate-limit bucket.
     trusted_proxy_ips: list[str] = ["127.0.0.1", "::1"]
 
     # Google OAuth2
@@ -31,6 +35,13 @@ class Settings(BaseSettings):
     mail_from: str = ""
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    @field_validator("trusted_proxy_ips")
+    @classmethod
+    def validate_trusted_proxy_ips(cls, value: list[str]) -> list[str]:
+        for entry in value:
+            ip_network(entry, strict=False)  # Raises ValueError when malformed.
+        return value
 
     def model_post_init(self, __context: object) -> None:
         # In development, auto-generate any missing secrets so a fresh checkout
