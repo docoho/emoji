@@ -1,12 +1,44 @@
 from datetime import datetime
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
 
 EmojiModerationStatus = Literal["draft", "pending", "approved", "rejected"]
 CreatorEmojiIntent = Literal["draft", "submit"]
 EmojiReportReason = Literal["spam", "copyright", "offensive", "misleading", "other"]
 EmojiReportStatus = Literal["open", "dismissed", "actioned"]
+
+MAX_KEYWORDS = 30
+MAX_KEYWORD_LENGTH = 50
+# EmojiSubmission stores keywords comma-joined in a 512-character column, which
+# neither SQLModel table models nor SQLite enforce.
+MAX_KEYWORDS_STORED_LENGTH = 512
+
+
+def _validate_keywords_fit_column(keywords: list[str]) -> list[str]:
+    if len(",".join(keywords)) > MAX_KEYWORDS_STORED_LENGTH:
+        raise ValueError(
+            f"Keywords must total at most {MAX_KEYWORDS_STORED_LENGTH} characters"
+        )
+    return keywords
+
+
+# Input-only types. Keep these off EmojiBase: the Emoji response model inherits
+# from it, so rows predating the limits would fail to serialize.
+SymbolInput = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=8)
+]
+TitleInput = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)
+]
+KeywordInput = Annotated[
+    str, StringConstraints(strip_whitespace=True, max_length=MAX_KEYWORD_LENGTH)
+]
+KeywordsInput = Annotated[
+    list[KeywordInput],
+    Field(max_length=MAX_KEYWORDS),
+    AfterValidator(_validate_keywords_fit_column),
+]
 
 
 class EmojiBase(BaseModel):
@@ -18,19 +50,21 @@ class EmojiBase(BaseModel):
 
 
 class EmojiCreate(EmojiBase):
-    pass
+    symbol: SymbolInput
+    title: TitleInput
+    keywords: KeywordsInput = Field(default_factory=list)
 
 
-class CreatorEmojiCreate(EmojiBase):
+class CreatorEmojiCreate(EmojiCreate):
     intent: CreatorEmojiIntent = "submit"
 
 
 class EmojiUpdate(BaseModel):
-    symbol: Optional[str] = Field(default=None, min_length=1, max_length=8)
-    title: Optional[str] = Field(default=None, max_length=128)
+    symbol: Optional[SymbolInput] = None
+    title: Optional[TitleInput] = None
     description: Optional[str] = Field(default=None, max_length=256)
     category: Optional[str] = Field(default=None, max_length=64)
-    keywords: Optional[list[str]] = None
+    keywords: Optional[KeywordsInput] = None
 
 
 class Emoji(EmojiBase):

@@ -9,12 +9,19 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, col, delete, or_, select
 
 from app.api.deps import get_current_user, get_optional_user
-from app.api.helpers import build_report_item, load_comment_counts, load_like_counts, load_liked_set, load_submitter_names, normalize_keywords
+from app.api.helpers import (
+    apply_emoji_update,
+    build_emoji_item,
+    build_emoji_items,
+    build_report_item,
+    can_manage_submission,
+    commit_emoji_change,
+    normalize_keywords,
+)
 from app.core.emoji_moderation import (
     EMOJI_STATUS_PENDING,
     apply_public_emoji_filter,
     is_public_emoji,
-    reset_moderation_on_edit,
 )
 from app.core.ratelimit import comment_limiter, content_create_limiter, like_limiter, report_limiter
 from app.db import get_session
@@ -54,14 +61,6 @@ def _normalize_optional_text(value: Optional[str]) -> Optional[str]:
     return cleaned or None
 
 
-def _can_manage_submission(submission: EmojiSubmission, current_user: Optional[User]) -> bool:
-    if current_user is None:
-        return False
-    if submission.submitter_id == current_user.id:
-        return True
-    return submission.submitter_id is None and submission.submitter_email == current_user.email
-
-
 def _apply_list_filters(
     statement,
     *,
@@ -89,35 +88,6 @@ def _apply_list_filters(
         query = query.where(EmojiSubmission.category == category)
 
     return query
-
-
-def _build_emoji_item(
-    submission: EmojiSubmission,
-    *,
-    current_user: Optional[User],
-    submitter_names: dict[int, str | None],
-    like_counts: dict[int, int],
-    comment_counts: dict[int, int],
-    liked_set: set[int],
-) -> Emoji:
-    submission_id = submission.id or 0
-    return Emoji(
-        id=submission_id,
-        symbol=submission.symbol,
-        title=submission.title,
-        description=submission.description,
-        category=submission.category,
-        keywords=submission.keyword_list,
-        can_delete=_can_manage_submission(submission, current_user),
-        like_count=like_counts.get(submission_id, 0),
-        comment_count=comment_counts.get(submission_id, 0),
-        is_liked=submission_id in liked_set,
-        created_at=submission.created_at,
-        submitter_id=submission.submitter_id,
-        submitter_name=submitter_names.get(submission.submitter_id) if submission.submitter_id else None,
-        moderation_status=submission.moderation_status,
-        moderation_reason=submission.moderation_reason,
-    )
 
 
 def _build_ranking_query(
@@ -234,6 +204,7 @@ def list_emojis(
     )
     total_submissions = session.exec(count_query).one()
 
+    like_counts: Optional[dict[int, int]] = None
     ranking_sort = sort == "popular" or sort in RANKING_WINDOWS
     if ranking_sort:
         ranking_rows = session.exec(
@@ -249,7 +220,6 @@ def list_emojis(
         ).all()
         submissions = [row[0] for row in ranking_rows]
         like_counts = {row[0].id: row[1] for row in ranking_rows if row[0].id is not None}
-        emoji_ids = [s.id for s in submissions if s.id is not None]
     else:
         query = base_query
         if sort == "date_asc":
@@ -261,26 +231,10 @@ def list_emojis(
         else:
             query = query.order_by(EmojiSubmission.created_at.desc(), EmojiSubmission.id.desc())
         submissions = session.exec(query.limit(limit).offset(offset)).all()
-        emoji_ids = [submission.id for submission in submissions if submission.id is not None]
-        like_counts = load_like_counts(session, emoji_ids)
 
-    result_ids = [submission.id for submission in submissions if submission.id is not None]
-    comment_counts = load_comment_counts(session, result_ids)
-    liked_set = load_liked_set(session, current_user, result_ids)
-    submitter_names = load_submitter_names(session, submissions)
-
-    items = [
-        _build_emoji_item(
-            submission,
-            current_user=current_user,
-            submitter_names=submitter_names,
-            like_counts=like_counts,
-            comment_counts=comment_counts,
-            liked_set=liked_set,
-        )
-        for submission in submissions
-    ]
-
+    items = build_emoji_items(
+        session, submissions, current_user=current_user, like_counts=like_counts
+    )
     return EmojiListResponse(items=items, total=total_submissions, limit=limit, offset=offset)
 
 
@@ -313,26 +267,10 @@ def create_emoji(
     submission.keyword_list = normalize_keywords(payload.keywords)
 
     session.add(submission)
-    try:
-        session.commit()
-    except IntegrityError as exc:
-        # Concurrent insert raced past the existence check.
-        session.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail="Emoji already exists"
-        ) from exc
+    commit_emoji_change(session)
     session.refresh(submission)
 
-    return Emoji(
-        id=submission.id or 0,
-        symbol=submission.symbol,
-        title=submission.title,
-        description=submission.description,
-        category=submission.category,
-        keywords=submission.keyword_list,
-        can_delete=True,
-        moderation_status=submission.moderation_status,
-    )
+    return build_emoji_item(session, submission, current_user=current_user)
 
 
 @router.put("/{emoji_id}", response_model=Emoji)
@@ -348,39 +286,15 @@ def update_emoji(
     if submission is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Emoji not found")
 
-    if not _can_manage_submission(submission, current_user):
+    if not can_manage_submission(submission, current_user):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not allowed to edit")
 
-    reset_moderation_on_edit(submission, payload)
-
-    if payload.symbol is not None:
-        submission.symbol = payload.symbol
-    if payload.title is not None:
-        submission.title = payload.title
-    if payload.description is not None:
-        submission.description = payload.description
-    if payload.category is not None:
-        submission.category = payload.category
-    if payload.keywords is not None:
-        submission.keyword_list = normalize_keywords(payload.keywords)
-
+    apply_emoji_update(submission, payload)
     session.add(submission)
-    session.commit()
+    commit_emoji_change(session)
     session.refresh(submission)
 
-    comment_counts = load_comment_counts(session, [emoji_id])
-    return Emoji(
-        id=submission.id or 0,
-        symbol=submission.symbol,
-        title=submission.title,
-        description=submission.description,
-        category=submission.category,
-        keywords=submission.keyword_list,
-        can_delete=True,
-        comment_count=comment_counts.get(emoji_id, 0),
-        moderation_status=submission.moderation_status,
-        moderation_reason=submission.moderation_reason,
-    )
+    return build_emoji_item(session, submission, current_user=current_user)
 
 
 @router.delete("/{emoji_id}", response_class=Response)
@@ -395,7 +309,7 @@ def delete_emoji(
     if submission is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Emoji not found")
 
-    if not _can_manage_submission(submission, current_user):
+    if not can_manage_submission(submission, current_user):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not allowed to delete")
 
     session.exec(delete(CollectionEmoji).where(CollectionEmoji.emoji_id == emoji_id))

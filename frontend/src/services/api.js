@@ -3,16 +3,30 @@
 // This ensures it works from any device on the network (not just localhost)
 const API_BASE = ''
 
+// FastAPI sends a string `detail` for HTTPException but a list of
+// { loc, msg } objects for 422 validation failures.
+function formatErrorDetail(detail) {
+  if (!Array.isArray(detail)) return detail
+  return detail
+    .map(({ loc = [], msg }) => {
+      const field = loc.filter((part) => part !== 'body').join('.')
+      return field ? `${field}: ${msg}` : msg
+    })
+    .join('; ')
+}
+
 async function buildApiError(response, fallbackMessage) {
   const errorBody = await response.json().catch(() => ({}))
-  const error = new Error(errorBody.detail ?? fallbackMessage)
+  const error = new Error(formatErrorDetail(errorBody.detail) || fallbackMessage)
   error.status = response.status
   return error
 }
 
 function normalizeCollectionPayload(payload = {}) {
   const name = payload.name ?? payload.title ?? ''
-  const description = payload.description ?? undefined
+  // Keep null distinct from undefined: null clears the description, while
+  // undefined is dropped from the JSON body and leaves it unchanged.
+  const { description } = payload
   let kind = payload.kind
 
   if (!kind) {
@@ -125,11 +139,7 @@ export async function loginUser(payload) {
 
 export async function fetchCurrentUser(token) {
   if (!token) return null
-  try {
-    return await request('/api/auth/me', { token })
-  } catch {
-    return null
-  }
+  return request('/api/auth/me', { token })
 }
 
 export async function updateEmoji(id, payload, token) {

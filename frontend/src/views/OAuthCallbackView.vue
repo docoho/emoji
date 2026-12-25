@@ -2,11 +2,13 @@
 import { onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuth } from '../composables/useAuth'
+import { useToast } from '../composables/useToast'
 import { exchangeOAuthCode, fetchCurrentUser } from '../services/api'
 
 const route = useRoute()
 const router = useRouter()
 const { setSession } = useAuth()
+const { addToast } = useToast()
 const error = ref('')
 const loading = ref(true)
 
@@ -38,8 +40,17 @@ onMounted(async () => {
 
   try {
     const { access_token: token } = await exchangeOAuthCode(code)
-    const user = await fetchCurrentUser(token)
-    setSession({ token, user })
+    setSession({ token, user: null })
+    try {
+      const user = await fetchCurrentUser(token)
+      setSession({ token, user })
+    } catch (profileError) {
+      if (profileError.status === 401) throw profileError
+      addToast(
+        'Signed in, but your profile is temporarily unavailable. Your session was kept.',
+        'error',
+      )
+    }
     router.push(redirectTo)
   } catch (err) {
     error.value = 'Failed to complete login'

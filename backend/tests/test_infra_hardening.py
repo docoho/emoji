@@ -192,6 +192,20 @@ def test_alembic_upgrade_builds_current_sqlite_schema(tmp_path: Path) -> None:
 
         like_indexes = {row[1] for row in connection.execute("PRAGMA index_list('emojilike')")}
         assert "idx_emojilike_emoji_created" in like_indexes
+
+        unique_indexes = [
+            row[1]
+            for row in connection.execute("PRAGMA index_list('emojisubmission')")
+            if row[2]
+        ]
+        assert any(
+            {
+                column[2]
+                for column in connection.execute(f"PRAGMA index_info('{index_name}')")
+            }
+            == {"symbol", "title"}
+            for index_name in unique_indexes
+        )
     finally:
         connection.close()
 
@@ -278,7 +292,7 @@ def test_run_alembic_upgrade_stamps_legacy_db_then_upgrades(tmp_path: Path, monk
         }
         assert "alembic_version" in tables
         version = verify.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-        assert version == "20260513_0001"
+        assert version == "20261225_0001"
     finally:
         verify.close()
 
@@ -307,23 +321,168 @@ def test_run_alembic_upgrade_creates_schema_on_fresh_db(tmp_path: Path, monkeypa
         }
         assert {"alembic_version", "user", "emojisubmission"} <= tables
         version = verify.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-        assert version == "20260513_0001"
+        assert version == "20261225_0001"
     finally:
         verify.close()
 
 
-def test_enforce_required_secrets_fails_in_production(monkeypatch) -> None:
-    """Production startup must abort if SECRET_KEY or OAUTH_STATE_SECRET is empty."""
+def test_run_alembic_upgrade_rejects_incomplete_legacy_schema(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A partial pre-Alembic database is diagnosed before it is stamped."""
+    import app.db as db_module
+    from sqlalchemy import create_engine as sa_create_engine
+
+    db_path = tmp_path / "partial-legacy.sqlite3"
+    connection = sqlite3.connect(db_path)
+    try:
+        connection.execute("CREATE TABLE user (id INTEGER PRIMARY KEY)")
+        connection.execute("CREATE TABLE emojisubmission (id INTEGER PRIMARY KEY)")
+        connection.commit()
+    finally:
+        connection.close()
+
+    partial_engine = sa_create_engine(
+        f"sqlite:///{db_path}", connect_args={"check_same_thread": False}
+    )
+    monkeypatch.setattr(db_module, "engine", partial_engine)
+    monkeypatch.setattr(db_module.settings, "database_url", f"sqlite:///{db_path}")
+
+    with pytest.raises(RuntimeError, match=r"missing tables:.*collectionemoji") as exc_info:
+        db_module.run_alembic_upgrade()
+    assert "missing columns:" in str(exc_info.value)
+
+    verify = sqlite3.connect(db_path)
+    try:
+        tables = {
+            row[0]
+            for row in verify.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        assert "alembic_version" not in tables
+    finally:
+        verify.close()
+
+
+def test_unique_emoji_migration_rejects_existing_duplicates(tmp_path: Path) -> None:
+    backend_dir = Path(__file__).resolve().parents[1]
+    db_path = tmp_path / "duplicate-emojis.sqlite3"
+    config = Config(str(backend_dir / "alembic.ini"))
+    config.set_main_option("script_location", str(backend_dir / "alembic"))
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
+    command.upgrade(config, "20260513_0001")
+
+    connection = sqlite3.connect(db_path)
+    try:
+        connection.execute(
+            "INSERT INTO emojisubmission "
+            "(symbol, title, keywords, created_at, moderation_status) "
+            "VALUES (?, ?, ?, ?, ?)",
+            ("🧪", "Duplicate", "", "2026-07-11 00:00:00", "pending"),
+        )
+        connection.execute(
+            "INSERT INTO emojisubmission "
+            "(symbol, title, keywords, created_at, moderation_status) "
+            "VALUES (?, ?, ?, ?, ?)",
+            ("🧪", "Duplicate", "", "2026-07-11 00:00:01", "pending"),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    with pytest.raises(RuntimeError, match=r"Duplicate.*ids=\[1,2\]"):
+        command.upgrade(config, "head")
+
+    verify = sqlite3.connect(db_path)
+    try:
+        version = verify.execute("SELECT version_num FROM alembic_version").fetchone()[0]
+        assert version == "20260513_0001"
+        assert verify.execute("SELECT COUNT(*) FROM emojisubmission").fetchone()[0] == 2
+    finally:
+        verify.close()
+
+
+def test_submitter_backfill_requires_evidence_beyond_a_matching_email(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    backend_dir = Path(__file__).resolve().parents[1]
+    db_path = tmp_path / "ownerless-emojis.sqlite3"
+    config = Config(str(backend_dir / "alembic.ini"))
+    config.set_main_option("script_location", str(backend_dir / "alembic"))
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
+    command.upgrade(config, "20260711_0001")
+
+    before, submitted, after = "2026-01-01 00:00:00", "2026-02-01 00:00:00", "2026-03-01 00:00:00"
+    users = [
+        (1, "original@example.com", False, before),
+        (2, "verified@example.com", True, after),
+        (3, "squatter@example.com", False, after),
+        (4, "bystander@example.com", False, before),
+    ]
+    # id, title, submitter_email, submitter_id
+    emojis = [
+        (10, "account predates it", "original@example.com", None),
+        (11, "verified later", "verified@example.com", None),
+        (12, "unverified signup afterwards", "squatter@example.com", None),
+        (13, "no such account", "gone@example.com", None),
+        (14, "no email", None, None),
+        (15, "already owned", "original@example.com", 4),
+    ]
+    connection = sqlite3.connect(db_path)
+    try:
+        connection.executemany(
+            "INSERT INTO user (id, email, email_verified, created_at, updated_at, "
+            "is_active, is_superuser, token_version) VALUES (?, ?, ?, ?, ?, 1, 0, 0)",
+            [(*row, row[3]) for row in users],
+        )
+        connection.executemany(
+            "INSERT INTO emojisubmission (id, symbol, title, submitter_email, submitter_id, "
+            "keywords, created_at, moderation_status) VALUES (?, '🧪', ?, ?, ?, '', ?, 'approved')",
+            [(*row, submitted) for row in emojis],
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    command.upgrade(config, "head")
+
+    verify = sqlite3.connect(db_path)
+    try:
+        owners = dict(verify.execute("SELECT id, submitter_id FROM emojisubmission").fetchall())
+    finally:
+        verify.close()
+    assert owners == {10: 1, 11: 2, 12: None, 13: None, 14: None, 15: 4}
+    # Operators need the leftovers listed, but emails must stay out of the logs.
+    logs = capsys.readouterr().err
+    assert "Assigned an owner to 2 legacy" in logs
+    assert "ids=[12, 13, 14]" in logs
+    assert "@example.com" not in logs
+
+
+@pytest.mark.parametrize(
+    ("secret_key", "oauth_state_secret", "message"),
+    [
+        ("", "o" * 32, "SECRET_KEY is missing"),
+        ("your-secret-key-here", "o" * 32, "known placeholder"),
+        ("too-short", "o" * 32, "at least 32 characters"),
+        ("s" * 32, "s" * 32, "must be different"),
+    ],
+)
+def test_enforce_required_secrets_rejects_invalid_production_values(
+    monkeypatch, secret_key: str, oauth_state_secret: str, message: str
+) -> None:
+    """Production startup must reject missing, public, short, or reused secrets."""
     import logging
     from app.core.config import settings
     from app.main import _enforce_required_secrets
 
     monkeypatch.setattr(settings, "environment", "production")
-    monkeypatch.setattr(settings, "secret_key", "")
-    monkeypatch.setattr(settings, "oauth_state_secret", "non-empty-but-other-missing")
+    monkeypatch.setattr(settings, "secret_key", secret_key)
+    monkeypatch.setattr(settings, "oauth_state_secret", oauth_state_secret)
 
     logger = logging.getLogger("test_required_secrets")
-    with pytest.raises(RuntimeError, match="SECRET_KEY"):
+    with pytest.raises(RuntimeError, match=message):
         _enforce_required_secrets(logger)
 
 
@@ -334,8 +493,8 @@ def test_enforce_required_secrets_passes_when_set(monkeypatch) -> None:
     from app.main import _enforce_required_secrets
 
     monkeypatch.setattr(settings, "environment", "production")
-    monkeypatch.setattr(settings, "secret_key", "configured-jwt-secret")
-    monkeypatch.setattr(settings, "oauth_state_secret", "configured-oauth-state-secret")
+    monkeypatch.setattr(settings, "secret_key", "j" * 32)
+    monkeypatch.setattr(settings, "oauth_state_secret", "o" * 32)
 
     logger = logging.getLogger("test_required_secrets")
     _enforce_required_secrets(logger)  # should not raise
@@ -372,7 +531,7 @@ def test_lifespan_aborts_in_production_with_missing_secrets(tmp_path: Path, monk
     monkeypatch.setattr(settings, "secret_key", "")
     monkeypatch.setattr(settings, "oauth_state_secret", "")
 
-    with pytest.raises(RuntimeError, match="Missing required secret"):
+    with pytest.raises(RuntimeError, match="Invalid production secret configuration"):
         with TestClient(app):
             pass
 
@@ -386,8 +545,8 @@ def test_lifespan_completes_when_secrets_present(tmp_path: Path, monkeypatch) ->
 
     _patch_lifespan_for_tmp_db(tmp_path, monkeypatch)
     monkeypatch.setattr(settings, "environment", "production")
-    monkeypatch.setattr(settings, "secret_key", "configured-jwt-secret")
-    monkeypatch.setattr(settings, "oauth_state_secret", "configured-oauth-state-secret")
+    monkeypatch.setattr(settings, "secret_key", "j" * 32)
+    monkeypatch.setattr(settings, "oauth_state_secret", "o" * 32)
 
     with TestClient(app) as client:
         resp = client.get("/api/health")
@@ -411,3 +570,19 @@ def test_settings_does_not_auto_generate_in_production() -> None:
     s = Settings(environment="production", secret_key="", oauth_state_secret="")
     assert s.secret_key == ""
     assert s.oauth_state_secret == ""
+
+
+def test_startup_migrations_keep_application_logging(tmp_path: Path, monkeypatch) -> None:
+    """Migrating at startup must not silence the server or the app afterwards."""
+    import logging
+
+    import app.db as db_module
+
+    _patch_lifespan_for_tmp_db(tmp_path, monkeypatch)
+    names = ("uvicorn.error", "uvicorn.access", "app.api.endpoints.auth")
+    for name in names:
+        monkeypatch.setattr(logging.getLogger(name), "disabled", False)
+
+    db_module.run_alembic_upgrade()
+
+    assert [name for name in names if logging.getLogger(name).disabled] == []

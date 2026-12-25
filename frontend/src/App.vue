@@ -5,20 +5,29 @@ import { RouterLink, RouterView } from 'vue-router'
 import ToastContainer from './components/ToastContainer.vue'
 import { useAuth } from './composables/useAuth'
 import { useTheme } from './composables/useTheme'
+import { useToast } from './composables/useToast'
 import { fetchCurrentUser } from './services/api'
 
 const { token, user, isAuthenticated, setSession, signOut, checkExpiry } = useAuth()
 const { theme, isDark, toggleTheme } = useTheme()
+const { addToast } = useToast()
 const showBackToTop = ref(false)
 
 const initializeUser = async () => {
   if (checkExpiry()) return
   if (token.value && !user.value) {
-    const profile = await fetchCurrentUser(token.value)
-    if (profile) {
+    try {
+      const profile = await fetchCurrentUser(token.value)
       setSession({ token: token.value, user: profile })
-    } else {
-      signOut()
+    } catch (error) {
+      if (error.status === 401) {
+        signOut()
+        return
+      }
+      addToast(
+        'Unable to restore your profile right now. Your session was kept; refresh to retry.',
+        'error',
+      )
     }
   }
 }

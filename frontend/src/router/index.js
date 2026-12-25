@@ -128,8 +128,25 @@ router.beforeEach(async (to) => {
   }
 
   if (to.meta.requiresSuperuser) {
-    const currentUser = await resolveCurrentUser()
     const { addToast } = useToast()
+    let currentUser
+    try {
+      currentUser = await resolveCurrentUser()
+    } catch (error) {
+      if (error.status === 401) {
+        useAuth().signOut()
+        addToast('Your session has expired. Please sign in again.', 'error')
+        return {
+          name: 'login',
+          query: { redirect: to.fullPath },
+        }
+      }
+      addToast(
+        'Unable to verify administrator access right now. Your session was kept.',
+        'error',
+      )
+      return { name: 'home' }
+    }
 
     if (currentUser && currentUser.is_superuser) {
       return true

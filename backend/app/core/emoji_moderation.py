@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Any, Optional
+from collections.abc import Iterable
+from typing import Optional
 
 from app.models import EmojiSubmission
 
@@ -35,17 +36,16 @@ def is_public_emoji(submission: Optional[EmojiSubmission]) -> bool:
     return bool(submission is not None and submission.moderation_status == EMOJI_STATUS_APPROVED)
 
 
-def reset_moderation_on_edit(submission: EmojiSubmission, payload: Any) -> bool:
+def reset_moderation_on_edit(submission: EmojiSubmission, changed_fields: Iterable[str]) -> bool:
     """Send an APPROVED submission back to PENDING when content is edited.
 
-    Returns True if a reset was applied, False otherwise. Only fires when the
-    submission is currently APPROVED and the payload supplies at least one
-    user-visible field. Clearing the moderated_* fields ensures the queue UI
-    shows a fresh entry for re-review.
+    ``changed_fields`` names the fields being written, including ones being
+    cleared. Returns True if a reset was applied, False otherwise. Clearing the
+    moderated_* fields ensures the queue UI shows a fresh entry for re-review.
     """
     if submission.moderation_status != EMOJI_STATUS_APPROVED:
         return False
-    if not any(getattr(payload, field, None) is not None for field in RE_MODERATION_TRIGGER_FIELDS):
+    if not set(changed_fields).intersection(RE_MODERATION_TRIGGER_FIELDS):
         return False
     submission.moderation_status = EMOJI_STATUS_PENDING
     submission.moderation_reason = None
